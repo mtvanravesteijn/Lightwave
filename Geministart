@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>POV Wave Display</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background-color: #000000;
+      color: #ffffff;
+      font-family: system-ui, -apple-system, sans-serif;
+      height: 100vh;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+    }
+    #controls {
+      width: 90%;
+      max-width: 400px;
+      background: #141414;
+      border: 1px solid #2a2a2a;
+      border-radius: 16px;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      z-index: 10;
+    }
+    h1 { font-size: 1.25rem; text-align: center; color: #f0f0f0; }
+    label { font-size: 0.85rem; color: #aaaaaa; display: flex; flex-direction: column; gap: 6px; }
+    input[type="text"], select {
+      background: #000000;
+      color: #ffffff;
+      border: 1px solid #333333;
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 1rem;
+      outline: none;
+    }
+    input[type="color"] {
+      width: 100%;
+      height: 44px;
+      border: none;
+      border-radius: 8px;
+      background: none;
+      cursor: pointer;
+    }
+    .row { display: flex; gap: 12px; }
+    .row label { flex: 1; }
+    button {
+      background: #00e676;
+      color: #000000;
+      font-weight: 700;
+      font-size: 1.05rem;
+      border: none;
+      border-radius: 10px;
+      padding: 14px;
+      cursor: pointer;
+      margin-top: 8px;
+    }
+    button:active { opacity: 0.85; }
+    .hint {
+      font-size: 0.78rem;
+      color: #888888;
+      text-align: center;
+      line-height: 1.4;
+    }
+    #povCanvas {
+      position: fixed;
+      top: 0; left: 0;
+      width: 100vw;
+      height: 100vh;
+      display: none;
+      background: #000000;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="controls">
+    <h1>POV Air Writer</h1>
+
+    <label>
+      Message (Keep it short, 1–8 chars)
+      <input type="text" id="textInput" value="HELLO" maxlength="16" />
+    </label>
+
+    <div class="row">
+      <label>
+        LED Color
+        <input type="color" id="colorInput" value="#00ff44" />
+      </label>
+
+      <label>
+        Wave Direction
+        <select id="dirInput">
+          <option value="both" selected>Back & Forth (Auto)</option>
+          <option value="ltr">Left to Right Only</option>
+          <option value="rtl">Right to Left Only</option>
+        </select>
+      </label>
+    </div>
+
+    <label>
+      Swing Speed Sensitivity
+      <select id="speedInput">
+        <option value="35">Fast Swing</option>
+        <option value="48" selected>Medium Swing</option>
+        <option value="65">Slow Swing</option>
+      </select>
+    </label>
+
+    <button id="startBtn">Start Fullscreen POV</button>
+    <p class="hint">
+      Turn screen brightness to 100%. Hold phone vertically and wave side-to-side in the dark. <strong>Tap anywhere on screen to exit.</strong>
+    </p>
+  </div>
+
+  <canvas id="povCanvas"></canvas>
+
+  <script>
+    const controls = document.getElementById('controls');
+    const canvas = document.getElementById('povCanvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const startBtn = document.getElementById('startBtn');
+
+    let isRunning = false;
+    let animationId = null;
+    let pixelColumns = [];
+    let currentCol = 0;
+    let swingDir = 1; // 1 = left-to-right, -1 = right-to-left
+    let dirMode = 'both';
+    let ledColor = '#00ff44';
+    let lastAccelX = 0;
+    let lastTurnTime = 0;
+    let wakeLock = null;
+
+    // 1. Convert text into vertical slices (bitmap columns)
+    function buildTextColumns(text, targetWidth, targetHeight) {
+      const offCanvas = document.createElement('canvas');
+      const offCtx = offCanvas.getContext('2d');
+
+      // Use a clean vertical resolution (e.g., 48 pixels tall) for crisp slices
+      const rows = 48;
+      offCtx.font = `900 ${rows}px sans-serif`;
+      const measured = Math.ceil(offCtx.measureText(text).width);
+      const cols = Math.max(measured + 8, 10);
+
+      offCanvas.width = cols;
+      offCanvas.height = rows;
+
+      offCtx.fillStyle = '#000000';
+      offCtx.fillRect(0, 0, cols, rows);
+
+      offCtx.fillStyle = '#ffffff';
+      offCtx.font = `900 ${rows * 0.85}px sans-serif`;
+      offCtx.textBaseline = 'middle';
+      offCtx.textAlign = 'center';
+      offCtx.fillText(text, cols / 2, rows / 2);
+
+      const imgData = offCtx.getImageData(0, 0, cols, rows).data;
+      const columns = [];
+
+      // Add blank padding columns on left and right for clean separation
+      const pad = 6;
+      for (let i = 0; i < pad; i++) columns.push(new Array(rows).fill(0));
+
+      for (let x = 0; x < cols; x++) {
+        const colArray = [];
+        for (let y = 0; y < rows; y++) {
+          const idx = (y * cols + x) * 4;
+          colArray.push(imgData[idx] > 128 ? 1 : 0);
+        }
+        columns.push(colArray);
+      }
+
+      for (let i = 0; i < pad; i++) columns.push(new Array(rows).fill(0));
+      return columns;
+    }
+
+    // 2. Detect arm swing turnaround via Accelerometer
+    function handleMotion(event) {
+      if (!isRunning) return;
+      const acc = event.acceleration || event.accelerationIncludingGravity;
+      if (!acc || acc.x === null) return;
+
+      const now = performance.now();
+      const x = acc.x;
+
+      // Detect zero-crossing on X-axis (peak of swing arc) with 180ms debounce
+      if (now - lastTurnTime > 180) {
+        if (lastAccelX < -2.5 && x >= -1.0) {
+          // Reached left edge, swinging right
+          lastTurnTime = now;
+          swingDir = 1;
+          currentCol = 0;
+        } else if (lastAccelX > 2.5 && x <= 1.0) {
+          // Reached right edge, swinging left
+          lastTurnTime = now;
+          swingDir = -1;
+          currentCol = pixelColumns.length - 1;
+        }
+      }
+      lastAccelX = x;
+    }
+
+    // 3. Render loop synchronized to display refresh
+    function renderLoop() {
+      if (!isRunning) return;
+
+      const w = canvas.width;
+      const h = canvas.height;
+
+      // Pure black clear (turns off OLED pixels)
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, w, h);
+
+      let activeSlice = null;
+
+      if (dirMode === 'both') {
+        if (currentCol >= 0 && currentCol < pixelColumns.length) {
+          activeSlice = pixelColumns[currentCol];
+          currentCol += swingDir;
+        }
+      } else if (dirMode === 'ltr') {
+        if (swingDir === 1 && currentCol < pixelColumns.length) {
+          activeSlice = pixelColumns[currentCol];
+          currentCol++;
+        }
+      } else if (dirMode === 'rtl') {
+        if (swingDir === -1 && currentCol >= 0) {
+          activeSlice = pixelColumns[currentCol];
+          currentCol--;
+        }
+      }
+
+      if (activeSlice) {
+        ctx.fillStyle = ledColor;
+        const rows = activeSlice.length;
+        const dotHeight = h / rows;
+        const stripeWidth = Math.max(8, Math.floor(w * 0.025));
+        const centerX = Math.floor((w - stripeWidth) / 2);
+
+        for (let r = 0; r < rows; r++) {
+          if (activeSlice[r]) {
+            ctx.fillRect(centerX, Math.floor(r * dotHeight), stripeWidth, Math.ceil(dotHeight * 0.85));
+          }
+        }
+      }
+
+      animationId = requestAnimationFrame(renderLoop);
+    }
+
+    // 4. Start Fullscreen POV Mode
+    startBtn.addEventListener('click', async () => {
+      const rawText = document.getElementById('textInput').value.trim().toUpperCase() || 'HELLO';
+      ledColor = document.getElementById('colorInput').value;
+      dirMode = document.getElementById('dirInput').value;
+      const speedTarget = parseInt(document.getElementById('speedInput').value, 10);
+
+      // Request fullscreen to hide Chrome URL bar & Android status bar
+      try {
+        if (document.documentElement.requestFullscreen) {
+          await document.documentElement.requestFullscreen();
+        }
+      } catch (e) { /* Ignore if blocked */ }
+
+      // Keep screen awake while waving
+      try {
+        if ('wakeLock' in navigator) {
+          wakeLock = await navigator.wakeLock.request('screen');
+        }
+      } catch (e) { /* Ignore if unsupported */ }
+
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+
+      // Resample columns to fit chosen swing speed
+      const baseCols = buildTextColumns(rawText, canvas.width, canvas.height);
+      pixelColumns = [];
+      for (let i = 0; i < speedTarget; i++) {
+        const mappedIdx = Math.floor((i / speedTarget) * baseCols.length);
+        pixelColumns.push(baseCols[mappedIdx]);
+      }
+
+      controls.style.display = 'none';
+      canvas.style.display = 'block';
+      isRunning = true;
+      currentCol = 0;
+      swingDir = 1;
+
+      window.addEventListener('devicemotion', handleMotion);
+      renderLoop();
+    });
+
+    // 5. Tap anywhere on canvas to exit POV mode
+    canvas.addEventListener('click', async () => {
+      isRunning = false;
+      cancelAnimationFrame(animationId);
+      window.removeEventListener('devicemotion', handleMotion);
+
+      if (wakeLock) {
+        await wakeLock.release();
+        wakeLock = null;
+      }
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+
+      canvas.style.display = 'none';
+      controls.style.display = 'flex';
+    });
+  </script>
+</body>
+</html>
